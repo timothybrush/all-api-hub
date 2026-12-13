@@ -92,7 +92,7 @@
       "groups": "グループ",
       "models": "モデル"
     },
-    "gatewayDescription": "アカウントキーをセルフホスト AI ゲートウェイチャネルとして取り込みます。取り込み後は、複数のキーを 1 つの AI API からクライアントで利用できます。",
+    "gatewayDescription": "API キーをセルフホスト AI ゲートウェイチャネルとして取り込みます。取り込み後は、複数のキーを 1 つの AI API からクライアントで利用できます。",
     "importMode": {
       "appendTo": "既存のチャネルに追加：{{name}}",
       "chooseTarget": "キーを追加するチャネルを選択",
@@ -295,6 +295,7 @@
     "rolling": "ローリング",
     "stale": "古い値",
     "unconfigured": "予算未設定",
+    "unknownEnforcement": "上限到達時の動作は不明です",
     "unknownWindow": "期間不明",
     "used": "使用済み"
   },
