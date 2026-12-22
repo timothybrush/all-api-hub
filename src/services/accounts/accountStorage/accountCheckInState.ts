@@ -79,6 +79,19 @@ export const isAutomaticCheckInDiscoveryCurrent = (
     snapshot.checkIn.methodKnowledge.lastAutomaticDiscoveryAttemptAt
 
 class AccountCheckInState {
+  /**
+   * Hold the account lock through the check-in history write. Read without
+   * persisting migrations here since those writes would reacquire this lock.
+   * An unavailable snapshot alone must not discard a confirmed grant.
+   */
+  withLockedCheckInAccounts<T>(
+    publish: (accounts: readonly SiteAccount[]) => Promise<T>,
+  ): Promise<T> {
+    return accountConfigStore.runExclusive(async () =>
+      publish((await accountConfigStore.readOrDefault()).accounts),
+    )
+  }
+
   /** Persist only a verified execution destination while its source is still current under the account lock. */
   async rememberNativeCheckInPage(
     snapshot: SiteAccount,
@@ -184,15 +197,19 @@ class AccountCheckInState {
   }
 
   /** Claims one bounded automatic discovery under the existing account write lock. */
-  async claimAutomaticCheckInDiscovery(id: string): Promise<{
+  async claimAutomaticCheckInDiscovery(snapshot: SiteAccount): Promise<{
     account: SiteAccount
     claimed: boolean
   } | null> {
+    const { id } = snapshot
     try {
       return await accountConfigStore.mutateAccount<{
         account: SiteAccount
         claimed: boolean
-      }>(id, (account) => {
+      } | null>(id, (account) => {
+        if (!hasSameAccountRequestIdentity(account, snapshot)) {
+          return { nextAccount: account, result: null, changed: false }
+        }
         const now = Date.now()
         if (!shouldAutomaticallyDiscoverAccountCheckIn(account, now)) {
           return {

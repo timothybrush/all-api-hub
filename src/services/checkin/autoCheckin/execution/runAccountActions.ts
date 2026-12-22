@@ -1,4 +1,5 @@
 import {
+  AUTO_CHECKIN_METHOD_IDS,
   CHECK_IN_METHOD_STATUS_OUTCOMES,
   CHECK_IN_METHOD_TODAY_STATUSES,
   CHECK_IN_STATUS_REFRESH_OUTCOMES,
@@ -18,8 +19,9 @@ import {
   isCheckInMethodStatusCurrent,
 } from "~/services/checkin/autoCheckin/domain"
 import {
-  revalidateCheckinGrants,
+  withVerifiedCheckinGrants,
   type AccountCheckinExecutionOutcome,
+  type VerifiedCheckinGrants,
 } from "~/services/checkin/autoCheckin/execution/accountExecution"
 import { checkInAccountIdentity } from "~/services/checkin/autoCheckin/execution/checkInMutationAdmission"
 import { canAutomaticallyRetryCheckinResult } from "~/services/checkin/autoCheckin/execution/resultPolicy"
@@ -110,70 +112,78 @@ export async function retryAccount(
   const manualRetryConfig =
     retryPreferences.autoCheckin ?? DEFAULT_PREFERENCES.autoCheckin
   const manualRetryStrategy = manualRetryConfig?.retryStrategy
-  const { outcomes, changedSubjects } = await revalidateCheckinGrants(
+  const publish = async ({
+    outcomes,
+    changedSubjects,
+  }: VerifiedCheckinGrants) => {
+    const result = outcomes[0]!.result
+    const { result: retryOutcome } = await autoCheckinStorage.updateStatus(
+      (current) => {
+        const currentResults = selectCurrentRunResults(
+          current?.perAccount,
+          {
+            [result.accountId]: result,
+          },
+          changedSubjects,
+          [account],
+        )
+        const selectedResult = currentResults[result.accountId]!
+        const perAccount: Record<string, CheckinAccountResult> = {
+          ...(current?.perAccount ?? {}),
+          ...currentResults,
+        }
+
+        const summary = recalculateSummaryFromResults(
+          perAccount,
+          current?.summary,
+        )
+
+        const retryState = mergeRunResults({
+          today,
+          // One strategy reading for every path. A manual retry must not admit a
+          // queue that the retry run and the alarm would then refuse to process.
+          enabled:
+            manualRetryConfig?.globalEnabled === true &&
+            manualRetryStrategy?.enabled === true,
+          maxAttempts: manualRetryStrategy?.maxAttemptsPerDay ?? 0,
+          current: current?.retryState,
+          results: currentResults,
+          replacePendingWithResults: false,
+        })
+
+        const pendingRetry = Boolean(
+          retryState?.day === today && retryState.pendingAccountIds.length > 0,
+        )
+
+        return {
+          result: { summary, pendingRetry, selectedResult },
+          patch: {
+            lastRunAt: new Date().toISOString(),
+            lastRunResult: getAutoCheckinRunResultFromSummary(summary),
+            perAccount,
+            pendingClaims: remainingPendingClaims(
+              current?.pendingClaims,
+              { [account.id]: result },
+              [account],
+            ),
+            summary,
+            retryState,
+            pendingRetry,
+            accountsSnapshot: updateSnapshotWithResult(
+              current?.accountsSnapshot,
+              selectedResult,
+            ),
+          },
+        }
+      },
+    )
+
+    return { result, retryOutcome, outcomes }
+  }
+  const { result, retryOutcome, outcomes } = await withVerifiedCheckinGrants(
     [account],
     [outcome],
-  )
-  const result = outcomes[0]!.result
-  const { result: retryOutcome } = await autoCheckinStorage.updateStatus(
-    (current) => {
-      const currentResults = selectCurrentRunResults(
-        current?.perAccount,
-        {
-          [result.accountId]: result,
-        },
-        changedSubjects,
-        [account],
-      )
-      const selectedResult = currentResults[result.accountId]!
-      const perAccount: Record<string, CheckinAccountResult> = {
-        ...(current?.perAccount ?? {}),
-        ...currentResults,
-      }
-
-      const summary = recalculateSummaryFromResults(
-        perAccount,
-        current?.summary,
-      )
-
-      const retryState = mergeRunResults({
-        today,
-        // One strategy reading for every path. A manual retry must not admit a
-        // queue that the retry run and the alarm would then refuse to process.
-        enabled:
-          manualRetryConfig?.globalEnabled === true &&
-          manualRetryStrategy?.enabled === true,
-        maxAttempts: manualRetryStrategy?.maxAttemptsPerDay ?? 0,
-        current: current?.retryState,
-        results: currentResults,
-        replacePendingWithResults: false,
-      })
-
-      const pendingRetry = Boolean(
-        retryState?.day === today && retryState.pendingAccountIds.length > 0,
-      )
-
-      return {
-        result: { summary, pendingRetry, selectedResult },
-        patch: {
-          lastRunAt: new Date().toISOString(),
-          lastRunResult: getAutoCheckinRunResultFromSummary(summary),
-          perAccount,
-          pendingClaims: remainingPendingClaims(
-            current?.pendingClaims,
-            { [account.id]: result },
-            [account],
-          ),
-          summary,
-          retryState,
-          pendingRetry,
-          accountsSnapshot: updateSnapshotWithResult(
-            current?.accountsSnapshot,
-            selectedResult,
-          ),
-        },
-      }
-    },
+    publish,
   )
 
   if (!outcome.reused && isSuccessfulCheckinStatus(result.status)) {
@@ -181,7 +191,7 @@ export async function retryAccount(
   }
   if (!outcome.reused && result.status === CHECKIN_RESULT_STATUS.SUCCESS) {
     await accountCheckinRunWorkflow.refreshAccountsAfterSuccessfulCheckins({
-      accountIds: [account.id],
+      outcomes,
       force: true,
       tempWindowRequestSource,
       protectionBypassExecution,
@@ -327,11 +337,21 @@ export async function verifyAccountStatus(
       verifiedToday === CHECK_IN_METHOD_TODAY_STATUSES.Checked
 
     const currentResult = current.perAccount?.[account.id]
+    const timestamp = observedAt ?? now
+    const attribution = siteDay
+      ? { siteDay }
+      : getCheckInSiteAttribution(
+          selectedMethodId,
+          timestamp,
+          selectedStatus.resetTimeZone,
+        )
     // The account now has the current observation. It cannot settle another day's history.
+    // Hanhegufei stores its reset zone, so the verified day comes from the observation.
     if (
-      siteDay &&
+      (siteDay ||
+        selectedMethodId === AUTO_CHECKIN_METHOD_IDS.HanhegufeiDailyCheckIn) &&
       currentResult?.methodId === selectedMethodId &&
-      currentResult.siteDay !== siteDay
+      currentResult.siteDay !== attribution.siteDay
     )
       return { patch: null, result: verifiedToday }
     if (
@@ -355,7 +375,7 @@ export async function verifyAccountStatus(
         }),
         reconciliation: CHECKIN_RECONCILIATION_OUTCOME.CHECKED,
         methodId: selectedMethodId,
-        timestamp: observedAt ?? now,
+        timestamp,
       }
     } else {
       const reasonCode =
@@ -381,17 +401,10 @@ export async function verifyAccountStatus(
           selectedMethodId,
         ),
         methodId: selectedMethodId,
-        timestamp: observedAt ?? now,
+        timestamp,
       }
     }
 
-    const attribution = siteDay
-      ? { siteDay }
-      : getCheckInSiteAttribution(
-          selectedMethodId,
-          updatedResult.timestamp,
-          selectedStatus.resetTimeZone,
-        )
     Object.assign(updatedResult, attribution)
     const pendingClaims = remainingPendingClaims(
       current.pendingClaims,

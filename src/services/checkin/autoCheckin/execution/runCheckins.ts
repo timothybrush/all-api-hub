@@ -1,3 +1,4 @@
+import { createAccountBatchQueue } from "~/services/accounts/accountBatch"
 import { accountQueries } from "~/services/accounts/accountStorage/accountQueries"
 import { buildAccountDisplayNameMap } from "~/services/accounts/utils/accountDisplayName"
 import { logger } from "~/services/checkin/autoCheckin/diagnostics"
@@ -8,7 +9,8 @@ import {
 } from "~/services/checkin/autoCheckin/discovery/inspection"
 import {
   isAutomaticExecutionEnabled,
-  revalidateCheckinGrants,
+  withVerifiedCheckinGrants,
+  type VerifiedCheckinGrants,
 } from "~/services/checkin/autoCheckin/execution/accountExecution"
 import { isRetryableCheckinResult } from "~/services/checkin/autoCheckin/execution/resultPolicy"
 import { accountCheckinRunWorkflow } from "~/services/checkin/autoCheckin/execution/runAccountWorkflow"
@@ -252,21 +254,24 @@ export async function runCheckins(options: {
     if (isDailyRun) {
       // Unselected automatic accounts must reach discovery before readiness
       // filtering. Probes retain the normal transport's per-site limits.
+      const discoveryQueue = createAccountBatchQueue()
       allAccounts = await Promise.all(
-        allAccounts.map(async (account) => {
-          const prepared = await prepareAutomaticCheckIn({
-            account,
-            context: { tempWindowRequestSource, protectionBypassExecution },
-            isAutomaticExecutionEnabled: () => isAutomaticExecutionEnabled(),
-          })
-          if (!prepared.account) preparationFailedIds.add(account.id)
-          if (prepared.confirmSelectedMethod)
-            selectedConfirmations.set(
-              account.id,
-              prepared.confirmSelectedMethod,
-            )
-          return prepared.account ?? account
-        }),
+        allAccounts.map((account) =>
+          discoveryQueue.run(account.id, async () => {
+            const prepared = await prepareAutomaticCheckIn({
+              account,
+              context: { tempWindowRequestSource, protectionBypassExecution },
+              isAutomaticExecutionEnabled: () => isAutomaticExecutionEnabled(),
+            })
+            if (!prepared.account) preparationFailedIds.add(account.id)
+            if (prepared.confirmSelectedMethod)
+              selectedConfirmations.set(
+                account.id,
+                prepared.confirmSelectedMethod,
+              )
+            return prepared.account ?? account
+          }),
+        ),
       )
     }
     const automaticExecutionEnabled =
@@ -446,12 +451,6 @@ export async function runCheckins(options: {
       return { persisted, summary: currentRunSummary }
     }
 
-    // API/page resources are limited by their owning lower layers.
-    let successCount = 0
-    let alreadyCheckedCount = 0
-    let failedCount = 0
-    let uncertainCount = 0
-
     const attempts = await accountCheckinRunWorkflow.runAccountCheckins({
       accounts: runnableAccounts,
       accountDisplayNameById,
@@ -464,136 +463,156 @@ export async function runCheckins(options: {
       expectedMethodIdsByAccount: options.expectedMethodIdsByAccount,
     })
 
-    const { outcomes: checkinOutcomes, changedSubjects } =
-      await revalidateCheckinGrants(runnableAccounts, attempts)
-    for (const outcome of checkinOutcomes) {
-      results[outcome.result.accountId] = outcome.result
-      if (isSuccessfulCheckinStatus(outcome.result.status)) {
-        successCount++
-        if (outcome.result.status === CHECKIN_RESULT_STATUS.ALREADY_CHECKED) {
-          alreadyCheckedCount++
+    const publish = async ({
+      outcomes: checkinOutcomes,
+      changedSubjects,
+    }: VerifiedCheckinGrants) => {
+      let successCount = 0
+      let alreadyCheckedCount = 0
+      let failedCount = 0
+      let uncertainCount = 0
+      for (const outcome of checkinOutcomes) {
+        results[outcome.result.accountId] = outcome.result
+        if (isSuccessfulCheckinStatus(outcome.result.status)) {
+          successCount++
+          if (outcome.result.status === CHECKIN_RESULT_STATUS.ALREADY_CHECKED) {
+            alreadyCheckedCount++
+          }
+        } else if (isFailedCheckinStatus(outcome.result.status)) {
+          failedCount++
+        } else if (outcome.result.status === CHECKIN_RESULT_STATUS.UNCERTAIN) {
+          uncertainCount++
         }
-      } else if (isFailedCheckinStatus(outcome.result.status)) {
-        failedCount++
-      } else if (outcome.result.status === CHECKIN_RESULT_STATUS.UNCERTAIN) {
-        uncertainCount++
+      }
+
+      const runtimeSkippedCount = checkinOutcomes.filter(
+        (outcome) => outcome.result.status === CHECKIN_RESULT_STATUS.SKIPPED,
+      ).length
+      const skippedCount =
+        accountSnapshots.length - runnableAccounts.length + runtimeSkippedCount
+      const summaryNeedsRetry = checkinOutcomes.some((outcome) =>
+        isRetryableCheckinResult(outcome.result),
+      )
+
+      const currentRunSummary: AutoCheckinRunSummary = {
+        totalEligible: accountSnapshots.length,
+        executed: successCount + failedCount + uncertainCount,
+        successCount,
+        ...(alreadyCheckedCount > 0 ? { alreadyCheckedCount } : {}),
+        failedCount,
+        skippedCount,
+        ...(uncertainCount > 0 ? { uncertainCount } : {}),
+        needsRetry: summaryNeedsRetry,
+      }
+      const analyticsSnapshots = buildAnalyticsSnapshots(
+        allAccounts,
+        accountDisplayNameById,
+        results,
+        loginProviderOwners,
+      )
+
+      // The retry queue and the merged history are derived from the stored
+      // status, so they are computed inside the update: a run that finished
+      // while this one was executing keeps its results instead of being
+      // reverted.
+      const { ok: persisted, result: runOutcome } =
+        await autoCheckinStorage.updateStatus((current) => {
+          const currentResults = selectCurrentRunResults(
+            current?.perAccount,
+            results,
+            changedSubjects,
+            allAccounts,
+          )
+          const retryStrategy = config.retryStrategy
+          const retryState = preserveGenericRetryLedger
+            ? current?.retryState
+            : mergeRunResults({
+                today,
+                enabled:
+                  config.globalEnabled === true &&
+                  retryStrategy?.enabled === true,
+                maxAttempts: retryStrategy?.maxAttemptsPerDay ?? 0,
+                current: current?.retryState,
+                results: currentResults,
+                replacePendingWithResults: isDailyRun,
+              })
+
+          const perAccount = mergePerAccountIfNeeded(current, currentResults)
+          const accountsSnapshot = mergeAccountsSnapshotIfNeeded(
+            current,
+            accountSnapshots,
+            currentResults,
+          )
+          const mergedSummary = mergeSummaryIfNeeded(
+            current,
+            currentRunSummary,
+            perAccount,
+            results,
+            accountSnapshots,
+          )
+          return {
+            result: {
+              mergedSummary,
+              retryPendingAfter:
+                retryState?.day === today
+                  ? retryState.pendingAccountIds.length
+                  : 0,
+            },
+            patch: {
+              lastRunAt: new Date().toISOString(),
+              lastRunResult: getAutoCheckinRunResultFromSummary(mergedSummary),
+              perAccount,
+              pendingClaims: remainingPendingClaims(
+                current?.pendingClaims,
+                results,
+                allAccounts,
+              ),
+              summary: mergedSummary,
+              ...(!preserveGenericRetryLedger
+                ? {
+                    retryState,
+                    pendingRetry:
+                      retryState?.day === today &&
+                      retryState.pendingAccountIds.length > 0,
+                  }
+                : {}),
+              accountsSnapshot,
+              ...(isDailyRun
+                ? {
+                    lastDailyRunDay: today,
+                    nextRetryScheduledAt: undefined,
+                    retryAlarmTargetDay: undefined,
+                  }
+                : {}),
+            },
+          }
+        })
+      return {
+        persisted,
+        runOutcome,
+        currentRunSummary,
+        checkinOutcomes,
+        analyticsSnapshots,
       }
     }
-
-    const runtimeSkippedCount = checkinOutcomes.filter(
-      (outcome) => outcome.result.status === CHECKIN_RESULT_STATUS.SKIPPED,
-    ).length
-    const skippedCount =
-      accountSnapshots.length - runnableAccounts.length + runtimeSkippedCount
-    const summaryNeedsRetry = checkinOutcomes.some((outcome) =>
-      isRetryableCheckinResult(outcome.result),
-    )
-
-    const currentRunSummary: AutoCheckinRunSummary = {
-      totalEligible: accountSnapshots.length,
-      executed: successCount + failedCount + uncertainCount,
+    const {
+      persisted,
+      runOutcome,
+      currentRunSummary,
+      checkinOutcomes,
+      analyticsSnapshots,
+    } = await withVerifiedCheckinGrants(runnableAccounts, attempts, publish)
+    const {
       successCount,
-      ...(alreadyCheckedCount > 0 ? { alreadyCheckedCount } : {}),
+      alreadyCheckedCount = 0,
       failedCount,
+      uncertainCount = 0,
       skippedCount,
-      ...(uncertainCount > 0 ? { uncertainCount } : {}),
-      needsRetry: summaryNeedsRetry,
-    }
+    } = currentRunSummary
     const updatedAccountIds = checkinOutcomes
       .filter((outcome) => isSuccessfulCheckinStatus(outcome.result.status))
       .map((outcome) => outcome.result.accountId)
 
-    const accountIdsToRefresh = checkinOutcomes
-      .filter(
-        (outcome) =>
-          !outcome.reused &&
-          outcome.result.status === CHECKIN_RESULT_STATUS.SUCCESS,
-      )
-      .map((outcome) => outcome.result.accountId)
-
-    const analyticsSnapshots = buildAnalyticsSnapshots(
-      allAccounts,
-      accountDisplayNameById,
-      results,
-      loginProviderOwners,
-    )
-
-    // The retry queue and the merged history are derived from the stored
-    // status, so they are computed inside the update: a run that finished
-    // while this one was executing keeps its results instead of being
-    // reverted.
-    const { ok: persisted, result: runOutcome } =
-      await autoCheckinStorage.updateStatus((current) => {
-        const currentResults = selectCurrentRunResults(
-          current?.perAccount,
-          results,
-          changedSubjects,
-          allAccounts,
-        )
-        const retryStrategy = config.retryStrategy
-        const retryState = preserveGenericRetryLedger
-          ? current?.retryState
-          : mergeRunResults({
-              today,
-              enabled:
-                config.globalEnabled === true &&
-                retryStrategy?.enabled === true,
-              maxAttempts: retryStrategy?.maxAttemptsPerDay ?? 0,
-              current: current?.retryState,
-              results: currentResults,
-              replacePendingWithResults: isDailyRun,
-            })
-
-        const perAccount = mergePerAccountIfNeeded(current, currentResults)
-        const accountsSnapshot = mergeAccountsSnapshotIfNeeded(
-          current,
-          accountSnapshots,
-          currentResults,
-        )
-        const mergedSummary = mergeSummaryIfNeeded(
-          current,
-          currentRunSummary,
-          perAccount,
-          results,
-          accountSnapshots,
-        )
-        return {
-          result: {
-            mergedSummary,
-            retryPendingAfter:
-              retryState?.day === today
-                ? retryState.pendingAccountIds.length
-                : 0,
-          },
-          patch: {
-            lastRunAt: new Date().toISOString(),
-            lastRunResult: getAutoCheckinRunResultFromSummary(mergedSummary),
-            perAccount,
-            pendingClaims: remainingPendingClaims(
-              current?.pendingClaims,
-              results,
-              allAccounts,
-            ),
-            summary: mergedSummary,
-            ...(!preserveGenericRetryLedger
-              ? {
-                  retryState,
-                  pendingRetry:
-                    retryState?.day === today &&
-                    retryState.pendingAccountIds.length > 0,
-                }
-              : {}),
-            accountsSnapshot,
-            ...(isDailyRun
-              ? {
-                  lastDailyRunDay: today,
-                  nextRetryScheduledAt: undefined,
-                  retryAlarmTargetDay: undefined,
-                }
-              : {}),
-          },
-        }
-      })
     const mergedSummary = runOutcome?.mergedSummary ?? currentRunSummary
     const retryPendingAfter = runOutcome?.retryPendingAfter ?? 0
 
@@ -605,7 +624,7 @@ export async function runCheckins(options: {
     )
 
     await accountCheckinRunWorkflow.refreshAccountsAfterSuccessfulCheckins({
-      accountIds: accountIdsToRefresh,
+      outcomes: checkinOutcomes,
       force: true,
       tempWindowRequestSource,
       protectionBypassExecution,
