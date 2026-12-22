@@ -222,6 +222,7 @@
       "linxi": "100xLabs",
       "loxo": "Loxo",
       "nexavlinks": "NexaVlinks",
+      "openMinds": "OpenMinds",
       "sidrune": "Sidrune",
       "sub2apiPro": "Sub2API Pro",
       "tokenFuture": "TokenFuture",
@@ -229,7 +230,8 @@
       "vc": "VC",
       "xiaobaiCode": "小白Code",
       "xingchi": "星馳",
-      "xingya": "星芽"
+      "xingya": "星芽",
+      "xishuApi": "熙數API"
     },
     "vcGift": {
       "description": "獎勵存入贈金帳戶，僅可用於允許贈金的群組，不可提領或轉贈。需要安全驗證時，請前往站點儀表板簽到。"
@@ -249,6 +251,8 @@
     "nativePageTriggerFailed": "擴充套件沒能點到該站點簽到頁面上的簽到按鈕（可能頁面回應慢，或操作被暫時限制）。請開啟該頁面手動簽到：{{checkInUrl}}",
     "nativePageVerificationRequired": "簽到被人機驗證阻擋，等候期間未偵測到驗證完成。請開啟簽到頁面完成驗證碼，並確認今日已簽到；若擴充套件狀態未更新，再點擊「重新嘗試」：{{checkInUrl}}",
     "oauthPreparationFailed": "簽到在第三方授權開始前失敗。可稍後重試，或開啟站點手動簽到。",
+    "openMindsFull": "簽到時每日額度已滿。",
+    "openMindsFullHint": "每日額度已滿。用掉一些後，今天還可以領取。",
     "relayForBenefits": "已領取權益：{{details}}",
     "relayForMakeup": "今日沒有可領取獎勵。補簽請前往官網日曆主動選擇日期：{{url}}",
     "relayForPartial": "已領取 {{completed}} / {{total}} 個活動，剩餘結果：{{error}}",

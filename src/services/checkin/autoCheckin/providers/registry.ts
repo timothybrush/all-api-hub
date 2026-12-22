@@ -87,6 +87,12 @@ import {
   resolveNexaVlinksCheckInTimezone,
 } from "~/services/apiService/sub2api/checkin/nexavlinksCheckInProtocol"
 import {
+  OPEN_MINDS_ORIGIN,
+  OPEN_MINDS_PAGE_PATH,
+  OPEN_MINDS_RESET_TIME_ZONE,
+  OPEN_MINDS_STATUS_ENDPOINT,
+} from "~/services/apiService/sub2api/checkin/openMindsCheckInProtocol"
+import {
   TOKEN_FUTURE_CHECK_IN_RESET_TIME_ZONE,
   tokenFutureStatusRoute,
 } from "~/services/apiService/sub2api/checkin/tokenFutureCheckInProtocol"
@@ -106,6 +112,10 @@ import {
   createXingchiDailyCheckInStatusEndpoint,
   resolveXingchiCheckInTimezone,
 } from "~/services/apiService/sub2api/checkin/xingchiCheckInProtocol"
+import {
+  createXishuApiStatusEndpoint,
+  XISHU_SOURCE_NAME,
+} from "~/services/apiService/sub2api/checkin/xishuApiCheckInProtocol"
 import type { AuthTypeEnum } from "~/types/auth"
 import type { CheckInMethodId, PersistedCheckInMethodId } from "~/types/checkIn"
 
@@ -183,7 +193,9 @@ type CheckInMethodSourceNameKey = `methods.sources.${
   | "tokenFuture"
   | "freeGg"
   | "guguga"
+  | "openMinds"
   | "baiApi"
+  | "xishuApi"
   | "sub2apiPro"
   | "toolcode"
   | "hiyo"
@@ -260,9 +272,11 @@ export const NON_REPEAT_SAFE_CHECKIN_METHOD_IDS: ReadonlySet<CheckInMethodId> =
     AUTO_CHECKIN_METHOD_IDS.LinxiDailyCheckIn,
     AUTO_CHECKIN_METHOD_IDS.GogogoDailyCheckIn,
     AUTO_CHECKIN_METHOD_IDS.GugugaDailyCheckIn,
+    AUTO_CHECKIN_METHOD_IDS.XishuApiDailyCheckIn,
     AUTO_CHECKIN_METHOD_IDS.XingyaDailyCheckIn,
     AUTO_CHECKIN_METHOD_IDS.ApiKeyCasaDailyCheckIn,
     AUTO_CHECKIN_METHOD_IDS.HubwayDailyCheckIn,
+    AUTO_CHECKIN_METHOD_IDS.OpenMindsDailyCheckIn,
     // Hosted Huihui fork: duplicate guarantees have not been verified.
     AUTO_CHECKIN_METHOD_IDS.HuihuiDailyCheckIn,
   ])
@@ -981,6 +995,24 @@ export const AUTO_CHECKIN_METHOD_DEFINITIONS = {
     legacy: false,
     newAccountCompatibility: false,
   },
+  [AUTO_CHECKIN_METHOD_IDS.OpenMindsDailyCheckIn]: {
+    id: AUTO_CHECKIN_METHOD_IDS.OpenMindsDailyCheckIn,
+    siteTypes: [SITE_TYPES.SUB2API],
+    // The operator embeds this separate application as a custom menu item.
+    origins: [OPEN_MINDS_ORIGIN],
+    discoveryOrigins: [OPEN_MINDS_ORIGIN],
+    nativePagePath: OPEN_MINDS_PAGE_PATH,
+    resetTimeZone: OPEN_MINDS_RESET_TIME_ZONE,
+    presentation: { sourceNameKey: "methods.sources.openMinds" },
+    source: {
+      kind: AUTO_CHECKIN_METHOD_SOURCE_KINDS.ThirdParty,
+      sourceName: "OpenMinds",
+    },
+    supportsStatusReadback: true,
+    feedbackStatusRoutes: [{ path: OPEN_MINDS_STATUS_ENDPOINT }],
+    legacy: false,
+    newAccountCompatibility: false,
+  },
   [AUTO_CHECKIN_METHOD_IDS.BaiApiDailyCheckIn]: {
     // #1746 plus api_base_url in the deployment's public settings (2026-11-15).
     discoveryOrigins: ["https://byeapi.top", "https://api.byeapi.top"],
@@ -1017,6 +1049,24 @@ export const AUTO_CHECKIN_METHOD_DEFINITIONS = {
     supportsStatusReadback: true,
     feedbackStatusRoutes: (): FeedbackStatusRoutes => [
       { path: createGugugaCheckInStatusEndpoint() },
+    ],
+    legacy: false,
+    newAccountCompatibility: false,
+  },
+  [AUTO_CHECKIN_METHOD_IDS.XishuApiDailyCheckIn]: {
+    id: AUTO_CHECKIN_METHOD_IDS.XishuApiDailyCheckIn,
+    siteTypes: [SITE_TYPES.SUB2API],
+    discoveryOrigins: ["https://www.xishuapi.com"],
+    unknownDiscoveryPriority: CHECK_IN_DISCOVERY_PRIORITIES.Generic,
+    nativePagePath: "/activities",
+    presentation: { sourceNameKey: "methods.sources.xishuApi" },
+    source: {
+      kind: AUTO_CHECKIN_METHOD_SOURCE_KINDS.ThirdParty,
+      sourceName: XISHU_SOURCE_NAME,
+    },
+    supportsStatusReadback: true,
+    feedbackStatusRoutes: (): FeedbackStatusRoutes => [
+      { path: createXishuApiStatusEndpoint() },
     ],
     legacy: false,
     newAccountCompatibility: false,
@@ -1179,11 +1229,14 @@ export function getCheckInMethodNativePagePath(
   return definition.nativePagePath
 }
 
-/** This method reports the server's calendar day without a known reset zone. */
+/** These methods report the server's calendar day without a known reset zone. */
 export function reportsCheckInServerDay(
   methodId: string | null | undefined,
 ): boolean {
-  return methodId === AUTO_CHECKIN_METHOD_IDS.GogogoDailyCheckIn
+  return (
+    methodId === AUTO_CHECKIN_METHOD_IDS.GogogoDailyCheckIn ||
+    methodId === AUTO_CHECKIN_METHOD_IDS.XishuApiDailyCheckIn
+  )
 }
 
 /** Whether persisted observations of this method may carry a site-reported zone. */

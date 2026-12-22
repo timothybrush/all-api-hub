@@ -38,7 +38,7 @@ import type {
 } from "~/types/checkIn"
 import { getDayKeyFromUnixSeconds } from "~/utils/core/dayKey"
 
-/** Gogogo reports a calendar day directly. Other period keys can represent non-midnight cycles. */
+/** Some methods report a calendar day directly. Other period keys can represent non-midnight cycles. */
 export function getReportedCheckInDay(
   methodId: CheckInMethodId | null | undefined,
   status: CheckInMethodStatus | undefined,
@@ -98,6 +98,21 @@ export function isCheckInMethodStatusCurrent(
   return (
     evidence.legacyDayKey ===
     getDayKeyFromUnixSeconds(Math.floor(now / 1000), timeZone)
+  )
+}
+
+/** A top-up limit only applies to the site day on which it was observed. */
+export function isDailyBalanceFull(
+  methodId: CheckInMethodId | undefined,
+  status: CheckInMethodStatus | undefined,
+  now?: number,
+  fallbackTimeZone?: string,
+) {
+  return (
+    methodId !== undefined &&
+    status?.outcome === CHECK_IN_METHOD_STATUS_OUTCOMES.Known &&
+    status.dailyBalanceFull === true &&
+    isCheckInMethodStatusCurrent(methodId, status, now, fallbackTimeZone)
   )
 }
 
@@ -426,6 +441,15 @@ const deriveExecutionEligibility = (
     return {
       eligible: false,
       skipReason: CHECK_IN_EXECUTION_SKIP_REASONS.MethodDisabled,
+    }
+  }
+  if (
+    statusControlsExecution &&
+    isDailyBalanceFull(methodId, knownStatus, input.now, input.timeZone)
+  ) {
+    return {
+      eligible: false,
+      skipReason: CHECK_IN_EXECUTION_SKIP_REASONS.DailyBalanceFull,
     }
   }
   if (checkedStatusIsCurrent) {
