@@ -1,3 +1,4 @@
+import { UPSTREAM_ERROR_CODES } from "~/services/apiTransport/responseError"
 import { getErrorMessage } from "~/utils/core/error"
 import { sanitizeSensitiveErrorText } from "~/utils/core/sanitizeSensitiveErrorText"
 
@@ -119,9 +120,14 @@ export function buildSafeProbeFailureDiagnostics(
   // The compatible SDK keeps the decoded error in data, separate from its message.
   // Retain only this known recovery code, never arbitrary provider data or codes.
   const data = readObjectRecord(readObjectRecord(error)?.data)
+  const upstreamCode = readObjectRecord(error)?.upstreamCode
   const chatDisabled =
     analyticsStatus === 400 &&
     readObjectRecord(data?.error)?.code === "chat_completions_disabled"
+  const unauthorizedClient =
+    analyticsStatus === 401 &&
+    (upstreamCode === UPSTREAM_ERROR_CODES.UnauthorizedClient ||
+      data?.type === UPSTREAM_ERROR_CODES.UnauthorizedClient)
 
   return {
     summaryKey: isRequestTimeoutError(error)
@@ -135,6 +141,9 @@ export function buildSafeProbeFailureDiagnostics(
             inferredHttpStatus: analyticsStatus,
             ...(chatDisabled
               ? { upstreamCode: "chat_completions_disabled" }
+              : {}),
+            ...(unauthorizedClient
+              ? { upstreamCode: UPSTREAM_ERROR_CODES.UnauthorizedClient }
               : {}),
           }
         : undefined,
@@ -196,7 +205,9 @@ export function inferStructuredHttpStatus(error: unknown): number | undefined {
   // After the AI SDK exhausts its retries, only the final attempt describes the failure.
   if (errorRecord.name === SDK_RETRY_ERROR) {
     const lastError = readObjectRecord(errorRecord.lastError)
-    const lastStatus = readFiniteStatus(lastError?.statusCode)
+    const lastStatus =
+      readFiniteStatus(lastError?.statusCode) ??
+      readFiniteStatus(lastError?.status)
     if (lastStatus !== undefined) return lastStatus
   }
 
